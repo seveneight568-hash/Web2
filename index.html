@@ -4044,17 +4044,39 @@
           return !!(partyState.partner && state.matchMode === 'pvp1v1');
         },
 
-        syncTimer: 0,
+        isRealPvpHost() {
+          return !!(partyState.partner && partyState.isHost && state.matchMode === 'pvp1v1');
+        },
 
-        sendCoopSnapshot() {
-          if (!this.isRealCoopHost() || state.mode !== 'playing') return;
+        isRealPvpGuest() {
+          return !!(partyState.partner && !partyState.isHost && state.matchMode === 'pvp1v1');
+        },
+
+        isRealMpHost() {
+          return this.isRealCoopHost() || this.isRealPvpHost();
+        },
+
+        isRealMpGuest() {
+          return this.isRealCoopGuest() || this.isRealPvpGuest();
+        },
+
+        syncTimer: 0,
+        ctrlSyncTimer: 0,
+
+        sendWorldSnapshot() {
+          if (!this.isRealMpHost() || state.mode !== 'playing') return;
           const packU = (arr) => arr.map(u => [
             u.id, u.type, Math.round(u.x), Math.round(u.yOffset || 0),
-            Math.round(u.hp), Math.round(u.maxHp), u.state, u.facing || 1,
-            u.ownerId || records.playerId, Number((u.scale || 1).toFixed(2))
+            Math.round(u.hp), Math.round(u.maxHp), u.state, u.facing || (u.side === 'ally' ? 1 : -1),
+            u.ownerId || records.playerId, Number((u.scale || 1).toFixed(2)),
+            u.isRealPlayerUnit ? 1 : 0, u.retreating ? 1 : 0
+          ]);
+          const packP = state.projectiles.slice(0, 28).map(p => [
+            p.side === 'ally' ? 1 : 0, p.kind, Math.round(p.x), Math.round(p.y), Math.round(p.vx), Math.round(p.vy)
           ]);
           this.sendToPartner({
-            type: 'coop_sync',
+            type: 'world_sync',
+            matchMode: state.matchMode,
             wave: state.wave,
             baseHp: Math.round(state.baseHp),
             baseMaxHp: state.baseMaxHp,
@@ -4064,55 +4086,144 @@
             stance: state.stance,
             mid: [Math.round(state.midTower.progress), state.midTower.owner, state.midTower.capturingBy],
             allies: packU(state.allies),
-            enemies: packU(state.enemies)
+            enemies: packU(state.enemies),
+            projectiles: packP
           });
         },
 
-        applyCoopSnapshot(msg) {
-          if (!this.isRealCoopGuest() || state.mode !== 'playing') return;
+        applyWorldSnapshot(msg) {
+          if (!this.isRealMpGuest() || state.mode !== 'playing') return;
+          const isPvpMirror = (state.matchMode === 'pvp1v1');
           state.wave = msg.wave || state.wave;
-          state.baseHp = msg.baseHp;
-          state.baseMaxHp = msg.baseMaxHp;
-          state.enemyBaseHp = msg.enemyBaseHp;
-          state.enemyBaseMaxHp = msg.enemyBaseMaxHp;
           state.kills = msg.kills || 0;
-          if (msg.stance) state.stance = msg.stance;
-          if (msg.mid) {
-            state.midTower.progress = msg.mid[0];
-            state.midTower.owner = msg.mid[1];
-            state.midTower.capturingBy = msg.mid[2];
+          if (!isPvpMirror) {
+            state.baseHp = msg.baseHp;
+            state.baseMaxHp = msg.baseMaxHp;
+            state.enemyBaseHp = msg.enemyBaseHp;
+            state.enemyBaseMaxHp = msg.enemyBaseMaxHp;
+            if (msg.stance) state.stance = msg.stance;
+            if (msg.mid) {
+              state.midTower.progress = msg.mid[0];
+              state.midTower.owner = msg.mid[1];
+              state.midTower.capturingBy = msg.mid[2];
+            }
+          } else {
+            // Mirror 1v1 PvP so Guest always sees themselves on Left (black "เรา") and Host on Right (blue "เพื่อน")
+            state.baseHp = msg.enemyBaseHp;
+            state.baseMaxHp = msg.enemyBaseMaxHp || state.baseMaxHp;
+            state.enemyBaseHp = msg.baseHp;
+            state.enemyBaseMaxHp = msg.baseMaxHp || state.enemyBaseMaxHp;
+            if (msg.mid) {
+              state.midTower.progress = -msg.mid[0];
+              state.midTower.owner = msg.mid[1] === 'ally' ? 'enemy' : (msg.mid[1] === 'enemy' ? 'ally' : 'neutral');
+              state.midTower.capturingBy = msg.mid[2] === 'ally' ? 'enemy' : (msg.mid[2] === 'enemy' ? 'ally' : 'none');
+            }
           }
-          const unpack = (rawArr, side) => {
+
+          const prevMap = new Map();
+          for (let i = 0; i < state.allies.length; i++) prevMap.set(state.allies[i].id, state.allies[i]);
+          for (let i = 0; i < state.enemies.length; i++) prevMap.set(state.enemies[i].id, state.enemies[i]);
+
+          const mergeList = (rawArr, side, mirrorX) => {
             const out = [];
             for (let i = 0; i < rawArr.length; i++) {
               const r = rawArr[i];
-              const isPartner = side === 'ally' && r[8] !== records.playerId;
-              out.push({
-                id: r[0],
-                side: side,
-                type: r[1],
-                x: r[2],
-                yOffset: r[3],
-                hp: r[4],
-                maxHp: r[5],
-                state: r[6],
-                facing: r[7],
-                ownerId: r[8],
-                isPartnerUnit: isPartner,
-                scale: r[9] || 1,
-                animTime: state.time * 7 + (i * 0.7),
-                hitFlash: 0,
-                shieldFlash: 0,
-                attackTimer: 0.3,
-                attackCooldown: 1.0,
-                mineTimer: (state.time * 1.1) % 1.6,
-                drawProgress: 0.5
-              });
+              const id = r[0];
+              const nx = mirrorX ? (WORLD_W - r[2]) : r[2];
+              const nFacing = mirrorX ? -(r[7] || -1) : (r[7] || (side === 'ally' ? 1 : -1));
+              const ownerId = r[8] || '';
+              const isPartner = !mirrorX && side === 'ally' && ownerId !== records.playerId;
+              const isRealEnemy = side === 'enemy' && (mirrorX || !!r[10]);
+              const existing = prevMap.get(id);
+              if (existing) {
+                if (r[4] < existing.hp) existing.hitFlash = 0.14;
+                existing.side = side;
+                existing.type = r[1];
+                existing.targetX = nx;
+                existing.yOffset = r[3];
+                existing.hp = r[4];
+                existing.maxHp = r[5];
+                existing.state = r[6];
+                existing.facing = nFacing;
+                existing.ownerId = ownerId;
+                existing.isPartnerUnit = isPartner;
+                existing.isRealPlayerUnit = isRealEnemy;
+                existing.scale = r[9] || 1;
+                existing.retreating = !!r[11];
+                out.push(existing);
+              } else {
+                out.push({
+                  id: id,
+                  side: side,
+                  type: r[1],
+                  x: nx,
+                  targetX: nx,
+                  yOffset: r[3],
+                  hp: r[4],
+                  maxHp: r[5],
+                  state: r[6],
+                  facing: nFacing,
+                  ownerId: ownerId,
+                  isPartnerUnit: isPartner,
+                  isRealPlayerUnit: isRealEnemy,
+                  scale: r[9] || 1,
+                  retreating: !!r[11],
+                  animTime: Math.random() * 6,
+                  hitFlash: 0,
+                  shieldFlash: 0,
+                  attackTimer: 0.3,
+                  attackCooldown: 1.0,
+                  mineTimer: 0,
+                  drawProgress: 0.5
+                });
+              }
             }
             return out;
           };
-          state.allies = unpack(msg.allies || [], 'ally');
-          state.enemies = unpack(msg.enemies || [], 'enemy');
+
+          if (!isPvpMirror) {
+            state.allies = mergeList(msg.allies || [], 'ally', false);
+            state.enemies = mergeList(msg.enemies || [], 'enemy', false);
+          } else {
+            state.allies = mergeList(msg.enemies || [], 'ally', true);
+            state.enemies = mergeList(msg.allies || [], 'enemy', true);
+          }
+
+          if (Array.isArray(msg.projectiles)) {
+            state.projectiles = msg.projectiles.map(p => ({
+              side: isPvpMirror ? (p[0] ? 'enemy' : 'ally') : (p[0] ? 'ally' : 'enemy'),
+              kind: p[1],
+              x: isPvpMirror ? (WORLD_W - p[2]) : p[2],
+              y: p[3],
+              vx: isPvpMirror ? -p[4] : p[4],
+              vy: p[5],
+              gravity: p[1] === 'darkorb' ? 220 : 460,
+              damage: 0,
+              radius: 16,
+              alive: true,
+              delay: 0,
+              trail: []
+            }));
+          }
+        },
+
+        syncGuestControl(dt) {
+          if (!this.isRealMpGuest() || !state.controlledUnitId) return;
+          const u = getControlledUnit();
+          if (!u || !isMyOwnUnit(u)) return;
+          const moveDir = ((manualInput.right || camKeys.right) ? 1 : 0) - ((manualInput.left || camKeys.left) ? 1 : 0);
+          if (moveDir !== 0) u.facing = moveDir;
+          this.ctrlSyncTimer += dt;
+          if (this.ctrlSyncTimer >= 0.08) {
+            this.ctrlSyncTimer = 0;
+            this.sendToPartner({
+              type: 'mp_cmd',
+              cmd: 'ctrl_move',
+              unitId: u.id,
+              ownerId: records.playerId,
+              dir: moveDir
+            });
+          }
         },
 
         joinRoom(code) {
@@ -4286,84 +4397,160 @@
             startOverlay.classList.add('hidden');
             matchOverlay.classList.add('hidden');
             startNewGame();
-          } else if (msg.type === 'coop_sync' && msg.roomCode === partyState.roomCode) {
-            this.applyCoopSnapshot(msg);
-          } else if (msg.type === 'coop_cmd' && msg.roomCode === partyState.roomCode && this.isRealCoopHost() && state.mode === 'playing') {
-            this.executeGuestCoopCmd(msg);
-          } else if (msg.type === 'pvp_spawn' && msg.roomCode === partyState.roomCode && state.mode === 'playing') {
-            this.spawnRealPvpEnemy(msg);
-          } else if (msg.type === 'pvp_spell' && msg.roomCode === partyState.roomCode && state.mode === 'playing') {
-            this.applyRealPvpEnemySpell(msg);
-          } else if (msg.type === 'pvp_base_hit' && msg.roomCode === partyState.roomCode && state.mode === 'playing') {
-            damageBase(msg.dmg || 15);
+          } else if ((msg.type === 'world_sync' || msg.type === 'coop_sync') && msg.roomCode === partyState.roomCode) {
+            this.applyWorldSnapshot(msg);
+          } else if ((msg.type === 'mp_cmd' || msg.type === 'coop_cmd') && msg.roomCode === partyState.roomCode && this.isRealMpHost() && state.mode === 'playing') {
+            this.executeGuestMpCmd(msg);
+          } else if (msg.type === 'pvp_gold' && msg.roomCode === partyState.roomCode && this.isRealPvpGuest() && state.mode === 'playing') {
+            const amt = Number(msg.amount || 0);
+            if (amt > 0) {
+              state.gold += amt;
+              state.totalGoldEarned += amt;
+              addFloatingText(MINE_ZONE_X, -42, '+' + Math.round(amt) + ' ทอง', '#fde68a', 13);
+            }
           } else if (msg.type === 'pvp_end' && msg.roomCode === partyState.roomCode && state.mode === 'playing') {
             endGame(msg.winnerId === records.playerId);
-          } else if (msg.type === 'game_action' && msg.roomCode === partyState.roomCode && state.mode === 'playing') {
-            this.applyRemoteAction(msg.action, msg.payload);
+          } else if (msg.type === 'coop_end' && msg.roomCode === partyState.roomCode && state.mode === 'playing') {
+            endGame(!!msg.victory);
           }
         },
 
-        executeGuestCoopCmd(msg) {
+        executeGuestMpCmd(msg) {
+          const isPvp = (state.matchMode === 'pvp1v1');
+          const guestId = msg.ownerId || (partyState.partner ? partyState.partner.id : '');
           if (msg.cmd === 'spawn') {
-            spawnAllyUnitDirect(msg.unitType, msg.ownerId, true);
-            Sound.spawn(ALLY_BASE_X + 35);
+            if (isPvp) {
+              this.spawnRealPvpEnemy(msg);
+            } else {
+              spawnAllyUnitDirect(msg.unitType, guestId, true);
+              Sound.spawn(ALLY_BASE_X + 35);
+            }
           } else if (msg.cmd === 'spell') {
-            const sx = msg.x || getFocusWorldX();
-            if (msg.spell === 'rain') {
-              Sound.rain(sx);
-              state.rainActiveTimer = 1.4;
-              for (let i = 0; i < 18; i++) {
-                const tx = Math.max(ALLY_BASE_X + 80, Math.min(ENEMY_BASE_X - 40, sx + (Math.random() - 0.5) * 460));
-                state.projectiles.push({ side: 'ally', kind: 'arrow', x: tx - 90, y: -320 - Math.random() * 120, vx: 120, vy: 430, gravity: 380, damage: 26 + state.arrowLevel * 6, radius: 22, alive: true, delay: i * 0.04, trail: [] });
-              }
-            } else if (msg.spell === 'frost') {
-              Sound.frost(sx);
-              spawnRing(sx, -20, '#67e8f9', 180);
-              for (let j = 0; j < state.enemies.length; j++) {
-                if (Math.abs(state.enemies[j].x - sx) <= 260) {
-                  damageUnit(state.enemies[j], 35 + state.arrowLevel * 6, false);
-                  state.enemies[j].slowTimer = 4.0;
+            if (isPvp) {
+              this.applyRealPvpEnemySpell({ spell: msg.spell, worldX: msg.x });
+            } else {
+              const sx = msg.x || getFocusWorldX();
+              if (msg.spell === 'rain') {
+                Sound.rain(sx);
+                state.rainActiveTimer = 1.4;
+                for (let i = 0; i < 18; i++) {
+                  const tx = Math.max(ALLY_BASE_X + 80, Math.min(ENEMY_BASE_X - 40, sx + (Math.random() - 0.5) * 460));
+                  state.projectiles.push({ side: 'ally', kind: 'arrow', x: tx - 90, y: -320 - Math.random() * 120, vx: 120, vy: 430, gravity: 380, damage: 26 + state.arrowLevel * 6, radius: 22, alive: true, delay: i * 0.04, trail: [] });
+                }
+              } else if (msg.spell === 'frost') {
+                Sound.frost(sx);
+                spawnRing(sx, -20, '#67e8f9', 180);
+                for (let j = 0; j < state.enemies.length; j++) {
+                  if (Math.abs(state.enemies[j].x - sx) <= 260) {
+                    damageUnit(state.enemies[j], 35 + state.arrowLevel * 6, false);
+                    state.enemies[j].freezeTimer = 4.0;
+                  }
+                }
+              } else if (msg.spell === 'heal') {
+                Sound.heal(sx);
+                for (let j = 0; j < state.allies.length; j++) {
+                  state.allies[j].hp = Math.min(state.allies[j].maxHp, state.allies[j].hp + state.allies[j].maxHp * 0.35);
+                  state.allies[j].shieldBuffTimer = Math.max(state.allies[j].shieldBuffTimer || 0, 3.0);
+                }
+                showToast((partyState.partner ? partyState.partner.name : 'เพื่อน') + ' ร่ายแสงศักดิ์สิทธิ์!');
+              } else if (msg.spell === 'meteor') {
+                Sound.meteor(sx);
+                for (let i = 0; i < 3; i++) {
+                  const tx = Math.max(ALLY_BASE_X + 100, Math.min(ENEMY_BASE_X - 40, sx + (i - 1) * 110));
+                  state.projectiles.push({ side: 'ally', kind: 'meteor', x: tx - 140, y: -380 - i * 60, vx: 190, vy: 440, gravity: 260, damage: 82 + state.arrowLevel * 12, radius: 95, alive: true, delay: i * 0.14, trail: [] });
                 }
               }
-            } else if (msg.spell === 'heal') {
-              Sound.heal(sx);
-              for (let j = 0; j < state.allies.length; j++) {
-                state.allies[j].hp = Math.min(state.allies[j].maxHp, state.allies[j].hp + state.allies[j].maxHp * 0.35);
-                state.allies[j].shieldBuffTimer = Math.max(state.allies[j].shieldBuffTimer || 0, 3.0);
-              }
-              showToast((partyState.partner ? partyState.partner.name : 'เพื่อน') + ' ร่ายแสงศักดิ์สิทธิ์!');
-            } else if (msg.spell === 'meteor') {
-              Sound.meteor(sx);
-              for (let i = 0; i < 3; i++) {
-                const tx = Math.max(ALLY_BASE_X + 100, Math.min(ENEMY_BASE_X - 40, sx + (i - 1) * 110));
-                state.projectiles.push({ side: 'ally', kind: 'meteor', x: tx - 140, y: -380 - i * 60, vx: 190, vy: 440, gravity: 260, damage: 82 + state.arrowLevel * 12, radius: 95, alive: true, delay: i * 0.14, trail: [] });
-              }
             }
-          } else if (msg.cmd === 'stance' && msg.stance) {
+          } else if (msg.cmd === 'stance' && msg.stance && !isPvp) {
             setStance(msg.stance);
           } else if (msg.cmd === 'repair') {
-            state.baseHp = Math.min(state.baseMaxHp, state.baseHp + 220);
+            if (isPvp) {
+              state.enemyBaseHp = Math.min(state.enemyBaseMaxHp, state.enemyBaseHp + 280);
+            } else {
+              state.baseHp = Math.min(state.baseMaxHp, state.baseHp + 280);
+            }
             Sound.upgrade();
+          } else if (msg.cmd === 'ctrl_move') {
+            const list = isPvp ? state.enemies : state.allies;
+            const u = list.find(unit => unit.id === msg.unitId && unit.ownerId === guestId && unit.ownerId !== records.playerId);
+            if (!u) return;
+            const hostDir = isPvp ? -(msg.dir || 0) : (msg.dir || 0);
+            u.remoteCtrlDir = hostDir;
+            u.remoteCtrlTimer = 0.28;
+            if (hostDir !== 0) u.facing = hostDir;
+          } else if (msg.cmd === 'ctrl_action') {
+            const list = isPvp ? state.enemies : state.allies;
+            const targets = isPvp ? state.allies : state.enemies;
+            const u = list.find(unit => unit.id === msg.unitId && unit.ownerId === guestId && unit.ownerId !== records.playerId);
+            if (!u) return;
+            const hostDir = isPvp ? -(msg.dir || 1) : (msg.dir || 1);
+            u.facing = hostDir;
+            u.remoteCtrlTimer = 0.35;
+            if (msg.action === 'dash') {
+              u.shieldBuffTimer = Math.max(u.shieldBuffTimer || 0, 0.55);
+              u.x = Math.max(ALLY_BASE_X + 20, Math.min(ENEMY_BASE_X - 42, u.x + hostDir * 125));
+              spawnRing(u.x, -20, '#38bdf8', 42);
+            } else if (msg.action === 'attack' || msg.action === 'skill') {
+              const mult = msg.action === 'skill' ? 1.85 : 1.25;
+              u.state = u.type === 'miner' ? 'mine' : 'attack';
+              u.attackTimer = Math.max(0.24, u.attackCooldown * 0.78);
+              if (u.type === 'archer') {
+                let tx = u.x + hostDir * 300;
+                let bestD = 380;
+                for (let j = 0; j < targets.length; j++) {
+                  const d = (targets[j].x - u.x) * hostDir;
+                  if (d > 10 && d < bestD) { bestD = d; tx = targets[j].x; }
+                }
+                const orig = u.damage;
+                u.damage = orig * mult;
+                fireArcProjectile(u, tx, 'arrow');
+                u.damage = orig;
+              } else if (u.type === 'mage') {
+                let best = null, bestD = 320;
+                for (let j = 0; j < targets.length; j++) {
+                  const d = (targets[j].x - u.x) * hostDir;
+                  if (d >= -20 && d < bestD) { bestD = d; best = targets[j]; }
+                }
+                if (best) {
+                  const orig = u.damage;
+                  u.damage = orig * mult;
+                  castMageLightning(u, best);
+                  u.damage = orig;
+                }
+              } else {
+                const reach = u.range + 40;
+                for (let j = 0; j < targets.length; j++) {
+                  const t = targets[j];
+                  const d = (t.x - u.x) * hostDir;
+                  if (d >= -16 && d <= reach) {
+                    damageUnit(t, u.damage * mult, msg.action === 'skill');
+                    if (u.type !== 'lancer' && msg.action !== 'skill') break;
+                  }
+                }
+              }
+            }
           }
         },
 
         spawnRealPvpEnemy(msg) {
-          const mapType = { miner: 'runner', shield: 'brute', archer: 'spear', lancer: 'brute', mage: 'darkmage' };
-          const et = mapType[msg.unitType] || 'runner';
+          // Keep the EXACT same hero unit class as the opponent spawned (no goblins/bots in 1v1!)
+          const ut = ['miner', 'shield', 'archer', 'lancer', 'mage'].includes(msg.unitType) ? msg.unitType : 'shield';
           const lv = Math.max(1, Number(msg.level || 1));
+          const dmgBonus = lv - 1;
           const stats = {
-            miner: { hp: 85, spd: 64, rng: 22, dmg: 10, cd: 1.0, sc: 0.95 },
-            shield: { hp: 245, spd: 50, rng: 28, dmg: 16 + (lv - 1) * 3, cd: 0.95, sc: 1.04 },
-            archer: { hp: 92, spd: 58, rng: 285, dmg: 18 + (lv - 1) * 6, cd: 1.1, sc: 1.0 },
-            lancer: { hp: 165, spd: 64, rng: 48, dmg: 24 + (lv - 1) * 6, cd: 0.92, sc: 1.08 },
-            mage: { hp: 96, spd: 46, rng: 255, dmg: 26 + (lv - 1) * 6, cd: 1.45, sc: 1.05 }
-          }[msg.unitType] || { hp: 110, spd: 58, rng: 26, dmg: 14, cd: 1.0, sc: 1.0 };
+            miner: { hp: 75, spd: 64, rng: 18, dmg: 6, cd: 1.0, sc: 1.0 },
+            shield: { hp: 245, spd: 50, rng: 28, dmg: 16 + dmgBonus * 3, cd: 0.95, sc: 1.0 },
+            archer: { hp: 88, spd: 58, rng: 300, dmg: 18 + dmgBonus * 7, cd: 1.1, sc: 1.0 },
+            lancer: { hp: 165, spd: 82, rng: 48, dmg: 30 + dmgBonus * 8, cd: 0.85, sc: 1.08 },
+            mage: { hp: 92, spd: 46, rng: 265, dmg: 28 + dmgBonus * 9, cd: 1.5, sc: 1.05 }
+          }[ut];
 
           state.enemies.push({
             id: 'pvp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
             side: 'enemy',
+            ownerId: msg.ownerId || (partyState.partner ? partyState.partner.id : 'guest'),
             isRealPlayerUnit: true,
-            type: et,
+            type: ut,
             x: ENEMY_BASE_X - 28,
             yOffset: (Math.random() - 0.5) * 14,
             hp: stats.hp,
@@ -4375,8 +4562,11 @@
             attackTimer: 0.2,
             animTime: Math.random() * 6,
             state: 'walk',
+            facing: -1,
             hitFlash: 0,
-            slowTimer: 0,
+            freezeTimer: 0,
+            mineTargetX: ENEMY_BASE_X - 160 + (Math.random() - 0.5) * 38,
+            mineTimer: 0,
             bounty: 24,
             scale: stats.sc
           });
@@ -4749,13 +4939,10 @@
         state.gold -= cost;
         Sound.spawn(ALLY_BASE_X + 35);
 
-        if (NetSync.isRealCoopGuest()) {
-          NetSync.sendToPartner({ type: 'coop_cmd', cmd: 'spawn', unitType: type, ownerId: records.playerId });
+        if (NetSync.isRealMpGuest()) {
+          NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'spawn', unitType: type, level: state.arrowLevel, ownerId: records.playerId });
           updateHUD();
           return;
-        }
-        if (NetSync.isRealPvp1v1()) {
-          NetSync.sendToPartner({ type: 'pvp_spawn', unitType: type, level: state.arrowLevel, ownerName: records.username });
         }
         spawnAllyUnitDirect(type, records.playerId, false);
         updateHUD();
@@ -4924,8 +5111,7 @@
         state.rainActiveTimer = 1.15;
         triggerShake(6.5, 0.38);
         Sound.rain(getFocusWorldX());
-        if (NetSync.isRealCoopGuest()) { NetSync.sendToPartner({ type: 'coop_cmd', cmd: 'spell', spell: 'rain', x: getFocusWorldX() }); return; }
-        if (NetSync.isRealPvp1v1()) { NetSync.sendToPartner({ type: 'pvp_spell', spell: 'rain', worldX: getFocusWorldX() }); }
+        if (NetSync.isRealMpGuest()) { NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'spell', spell: 'rain', x: getFocusWorldX() }); updateHUD(); return; }
 
         const dmg = 36 + (state.arrowLevel - 1) * 15;
         const volleyCount = 28;
@@ -4984,8 +5170,7 @@
         }
         state.frostCooldown = FROST_COOLDOWN;
         Sound.frost(getFocusWorldX());
-        if (NetSync.isRealCoopGuest()) { NetSync.sendToPartner({ type: 'coop_cmd', cmd: 'spell', spell: 'frost', x: getFocusWorldX() }); return; }
-        if (NetSync.isRealPvp1v1()) { NetSync.sendToPartner({ type: 'pvp_spell', spell: 'frost', worldX: getFocusWorldX() }); }
+        if (NetSync.isRealMpGuest()) { NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'spell', spell: 'frost', x: getFocusWorldX() }); updateHUD(); return; }
         triggerShake(5, 0.28);
 
         const dmg = 26 + (state.arrowLevel - 1) * 10;
@@ -5044,6 +5229,7 @@
         }
         state.healCooldown = HEAL_COOLDOWN;
         Sound.heal(getFocusWorldX());
+        if (NetSync.isRealMpGuest()) { NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'spell', spell: 'heal', x: getFocusWorldX() }); updateHUD(); return; }
 
         // Heal base slightly
         const baseHeal = Math.min(75, state.baseMaxHp - state.baseHp);
@@ -5100,8 +5286,7 @@
         }
         state.meteorCooldown = METEOR_COOLDOWN;
         Sound.meteor(getFocusWorldX());
-        if (NetSync.isRealCoopGuest()) { NetSync.sendToPartner({ type: 'coop_cmd', cmd: 'spell', spell: 'meteor', x: getFocusWorldX() }); return; }
-        if (NetSync.isRealPvp1v1()) { NetSync.sendToPartner({ type: 'pvp_spell', spell: 'meteor', worldX: getFocusWorldX() }); }
+        if (NetSync.isRealMpGuest()) { NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'spell', spell: 'meteor', x: getFocusWorldX() }); updateHUD(); return; }
         triggerShake(8, 0.42);
 
         const dmg = 82 + (state.arrowLevel - 1) * 24;
@@ -5195,9 +5380,14 @@
           return;
         }
         state.gold -= cost;
+        Sound.upgrade();
+        if (NetSync.isRealMpGuest()) {
+          NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'repair' });
+          updateHUD();
+          return;
+        }
         const heal = Math.min(280, state.baseMaxHp - state.baseHp);
         state.baseHp += heal;
-        Sound.upgrade();
         addFloatingText(ALLY_BASE_X + 10, -115, '+' + Math.round(heal) + ' HP', '#34d399', 16);
         spawnRing(ALLY_BASE_X, -50, '#34d399', 62);
         spawnParticles(ALLY_BASE_X, -50, '#34d399', 16, 1.4);
@@ -5332,22 +5522,24 @@
 
       function castMageLightning(mage, primaryTarget) {
         Sound.magic(mage.x);
-        const startX = mage.x + 12;
+        const isAlly = mage.side === 'ally';
+        const startX = mage.x + (isAlly ? 12 : -12);
         const startY = -34;
         const endX = primaryTarget.x;
         const endY = -22 * (primaryTarget.scale || 1);
-        spawnLightningChain(startX, startY, endX, endY, '#c4b5fd');
-        spawnRing(endX, endY, '#a78bfa', 44);
-        spawnParticles(endX, endY, '#c4b5fd', 10, 1.15);
+        spawnLightningChain(startX, startY, endX, endY, isAlly ? '#c4b5fd' : '#38bdf8');
+        spawnRing(endX, endY, isAlly ? '#a78bfa' : '#0284c7', 44);
+        spawnParticles(endX, endY, isAlly ? '#c4b5fd' : '#7dd3fc', 10, 1.15);
 
-        // Primary hit + chain AoE splash to nearby enemies
-        for (let j = 0; j < state.enemies.length; j++) {
-          const e = state.enemies[j];
+        // Primary hit + chain AoE splash to nearby opposing units
+        const targetPool = isAlly ? state.enemies : state.allies;
+        for (let j = 0; j < targetPool.length; j++) {
+          const e = targetPool[j];
           const d = Math.abs(e.x - primaryTarget.x);
           if (e === primaryTarget) {
             damageUnit(e, mage.damage, true);
           } else if (d <= 54) {
-            spawnLightningChain(endX, endY, e.x, -20 * (e.scale || 1), '#818cf8');
+            spawnLightningChain(endX, endY, e.x, -20 * (e.scale || 1), isAlly ? '#818cf8' : '#38bdf8');
             damageUnit(e, mage.damage * 0.65, false);
           }
         }
@@ -5389,6 +5581,11 @@
         spawnRing(ALLY_BASE_X + 26, -34, '#fb923c', 36);
         spawnParticles(ALLY_BASE_X + 26, -34, '#fb923c', 10, 1.1);
         if (state.baseHp <= 0 && state.mode === 'playing') {
+          if (NetSync.isRealPvpHost() && partyState.partner) {
+            NetSync.sendToPartner({ type: 'pvp_end', winnerId: partyState.partner.id });
+          } else if (NetSync.isRealCoopHost()) {
+            NetSync.sendToPartner({ type: 'coop_end', victory: false });
+          }
           endGame(false);
         }
       }
@@ -5401,12 +5598,11 @@
         addFloatingText(ENEMY_BASE_X - 24, -92, '-' + Math.round(dmg), '#fbbf24', 15);
         spawnRing(ENEMY_BASE_X - 30, -34, '#fbbf24', 34);
         spawnParticles(ENEMY_BASE_X - 30, -34, '#fb923c', 8, 1.0);
-        if (NetSync.isRealPvp1v1()) {
-          NetSync.sendToPartner({ type: 'pvp_base_hit', dmg: dmg });
-        }
         if (state.enemyBaseHp <= 0 && state.mode === 'playing') {
-          if (NetSync.isRealPvp1v1()) {
+          if (NetSync.isRealPvpHost()) {
             NetSync.sendToPartner({ type: 'pvp_end', winnerId: records.playerId });
+          } else if (NetSync.isRealCoopHost()) {
+            NetSync.sendToPartner({ type: 'coop_end', victory: true });
           }
           endGame(true);
         }
@@ -5561,8 +5757,19 @@
         ctrlDashCdText.textContent = dashCd > 0.05 ? Math.ceil(dashCd) + 's' : '';
       }
 
+      function isMyOwnUnit(u) {
+        if (!u || u.side !== 'ally') return false;
+        if (u.isPartnerUnit) return false;
+        if (u.ownerId && u.ownerId !== records.playerId) return false;
+        return true;
+      }
+
       function selectControlledUnit(u) {
         if (!u || u.side !== 'ally') return;
+        if (!isMyOwnUnit(u)) {
+          showToast('ตัวนี้เป็นของเพื่อน บังคับได้เฉพาะตัวของเราเท่านั้นค่ะ');
+          return;
+        }
         state.controlledUnitId = u.id;
         u.facing = 1;
         u.retreating = false;
@@ -5595,7 +5802,14 @@
       function performManualAttack() {
         if (state.mode !== 'playing') return;
         const u = getControlledUnit();
-        if (!u || u.attackTimer > 0) return;
+        if (!u || !isMyOwnUnit(u) || u.attackTimer > 0) return;
+        if (NetSync.isRealMpGuest()) {
+          u.attackTimer = Math.max(0.24, u.attackCooldown * 0.78);
+          state.manualAttackAnim = Math.min(0.42, u.attackTimer);
+          Sound.hit(u.x);
+          NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'ctrl_action', action: 'attack', unitId: u.id, ownerId: records.playerId, dir: u.facing || 1 });
+          return;
+        }
 
         const dir = u.facing || 1;
         const midAtkMult = (state.midTower.owner === 'ally' ? 1.15 : 1.0) * 1.25;
@@ -5695,9 +5909,18 @@
       function performManualSkill() {
         if (state.mode !== 'playing') return;
         const u = getControlledUnit();
-        if (!u) return;
+        if (!u || !isMyOwnUnit(u)) return;
         if (state.manualSkillCd > 0) {
           showToast('สกิลกำลังคูลดาวน์ ' + Math.ceil(state.manualSkillCd) + ' วินาที');
+          return;
+        }
+        if (NetSync.isRealMpGuest()) {
+          const metaG = UNIT_CONTROL_META[u.type] || { skillCd: 6.0 };
+          state.manualSkillCd = metaG.skillCd;
+          state.manualAttackAnim = 0.45;
+          Sound.magic(u.x);
+          NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'ctrl_action', action: 'skill', unitId: u.id, ownerId: records.playerId, dir: u.facing || 1 });
+          syncControlHud();
           return;
         }
 
@@ -5775,8 +5998,17 @@
       function performManualDash() {
         if (state.mode !== 'playing') return;
         const u = getControlledUnit();
-        if (!u) return;
+        if (!u || !isMyOwnUnit(u)) return;
         if (state.manualDashCd > 0) return;
+        if (NetSync.isRealMpGuest()) {
+          const dirG = (manualInput.right || camKeys.right) ? 1 : ((manualInput.left || camKeys.left) ? -1 : (u.facing || 1));
+          u.facing = dirG;
+          state.manualDashCd = 3.2;
+          Sound.lance(u.x);
+          NetSync.sendToPartner({ type: 'mp_cmd', cmd: 'ctrl_action', action: 'dash', unitId: u.id, ownerId: records.playerId, dir: dirG });
+          syncControlHud();
+          return;
+        }
 
         const dir = (manualInput.right || camKeys.right) ? 1 : ((manualInput.left || camKeys.left) ? -1 : (u.facing || 1));
         u.facing = dir;
@@ -5822,19 +6054,49 @@
         if (state.manualDashCd > 0) state.manualDashCd = Math.max(0, state.manualDashCd - dt);
         if (state.manualAttackAnim > 0) state.manualAttackAnim = Math.max(0, state.manualAttackAnim - dt);
 
-        // Co-op Guest receives authoritative world state from Host (no separate-world drift!)
-        if (NetSync.isRealCoopGuest()) {
+        // Multiplayer Guest (Co-op, 2v2, and 1v1) smoothly interpolates Host's authoritative world state
+        if (NetSync.isRealMpGuest()) {
+          const lerpFactor = Math.min(1, dt * 16);
+          for (let i = 0; i < state.allies.length; i++) {
+            const u = state.allies[i];
+            if (typeof u.targetX === 'number') u.x += (u.targetX - u.x) * lerpFactor;
+            u.animTime += dt * (u.state === 'walk' ? 8.8 : 5.8);
+            if (u.hitFlash > 0) u.hitFlash -= dt;
+            if (u.attackTimer > 0) u.attackTimer -= dt;
+            if (u.state === 'mine') u.mineTimer = (u.mineTimer + dt) % 1.6;
+          }
+          for (let i = 0; i < state.enemies.length; i++) {
+            const e = state.enemies[i];
+            if (typeof e.targetX === 'number') e.x += (e.targetX - e.x) * lerpFactor;
+            e.animTime += dt * (e.state === 'walk' ? 9.0 : 6.0);
+            if (e.hitFlash > 0) e.hitFlash -= dt;
+            if (e.attackTimer > 0) e.attackTimer -= dt;
+            if (e.state === 'mine') e.mineTimer = (e.mineTimer + dt) % 1.6;
+          }
+          for (let i = state.projectiles.length - 1; i >= 0; i--) {
+            const p = state.projectiles[i];
+            p.x += p.vx * dt;
+            p.vy += p.gravity * dt;
+            p.y += p.vy * dt;
+            if (p.y > 10) state.projectiles.splice(i, 1);
+          }
+          NetSync.syncGuestControl(dt);
+          if (state.controlledUnitId && !getControlledUnit()) {
+            releaseControlledUnit(true);
+          } else if (state.controlledUnitId) {
+            syncControlHud();
+          }
           updateEffects(dt);
           updateParticles(dt);
           updateFloatingTexts(dt);
           updateHUD();
           return;
         }
-        if (NetSync.isRealCoopHost()) {
+        if (NetSync.isRealMpHost()) {
           NetSync.syncTimer += dt;
-          if (NetSync.syncTimer >= 0.11) {
+          if (NetSync.syncTimer >= 0.075) {
             NetSync.syncTimer = 0;
-            NetSync.sendCoopSnapshot();
+            NetSync.sendWorldSnapshot();
           }
         }
 
@@ -5896,19 +6158,21 @@
           }
         }
 
-        // PvP 1v1 / 2v2 Rival Commander Continuous Deployment
+        // PvP 1v1 / 2v2 Rival Commander Continuous Deployment (ONLY when fighting AI, NEVER in real 1v1 with a friend!)
         if (state.matchMode === 'pvp1v1' || state.matchMode === 'pvp2v2') {
           if (state.enemyBaseFlash > 0) state.enemyBaseFlash = Math.max(0, state.enemyBaseFlash - dt);
-          state.rivalTimer -= dt;
-          const rivalCap = state.matchMode === 'pvp2v2' ? 20 : 14;
-          if (state.rivalTimer <= 0 && state.enemies.length < rivalCap) {
-            const roll = Math.random();
-            const eType = roll < 0.34 ? 'runner' : (roll < 0.62 ? 'brute' : (roll < 0.84 ? 'spear' : 'darkmage'));
-            spawnEnemy(eType);
-            if (state.matchMode === 'pvp2v2' && Math.random() < 0.42) {
-              spawnEnemy(Math.random() < 0.5 ? 'runner' : 'spear');
+          if (!NetSync.isRealPvp1v1()) {
+            state.rivalTimer -= dt;
+            const rivalCap = state.matchMode === 'pvp2v2' ? 20 : 14;
+            if (state.rivalTimer <= 0 && state.enemies.length < rivalCap) {
+              const roll = Math.random();
+              const eType = roll < 0.34 ? 'runner' : (roll < 0.62 ? 'brute' : (roll < 0.84 ? 'spear' : 'darkmage'));
+              spawnEnemy(eType);
+              if (state.matchMode === 'pvp2v2' && Math.random() < 0.42) {
+                spawnEnemy(Math.random() < 0.5 ? 'runner' : 'spear');
+              }
+              state.rivalTimer = state.matchMode === 'pvp2v2' ? (2.1 + Math.random() * 1.1) : (2.6 + Math.random() * 1.3);
             }
-            state.rivalTimer = state.matchMode === 'pvp2v2' ? (2.1 + Math.random() * 1.1) : (2.6 + Math.random() * 1.3);
           }
         }
 
@@ -5949,8 +6213,8 @@
           if (u.shieldBuffTimer > 0) u.shieldBuffTimer -= dt;
           if (u.attackTimer > 0) u.attackTimer -= dt;
 
-          // Manual Direct Control override
-          if (state.controlledUnitId && u.id === state.controlledUnitId) {
+          // Manual Direct Control override (strictly per-owner!)
+          if (state.controlledUnitId && u.id === state.controlledUnitId && isMyOwnUnit(u)) {
             const moveDir = ((manualInput.right || camKeys.right) ? 1 : 0) - ((manualInput.left || camKeys.left) ? 1 : 0);
             if (moveDir !== 0) {
               u.facing = moveDir;
@@ -5959,6 +6223,18 @@
             } else if (state.manualAttackAnim > 0) {
               u.state = u.type === 'miner' ? 'mine' : 'attack';
             } else {
+              u.state = 'idle';
+            }
+            continue;
+          }
+          if (u.remoteCtrlTimer > 0 && u.isPartnerUnit) {
+            u.remoteCtrlTimer = Math.max(0, u.remoteCtrlTimer - dt);
+            const rDir = u.remoteCtrlDir || 0;
+            if (rDir !== 0) {
+              u.facing = rDir;
+              u.x = Math.max(ALLY_BASE_X + 20, Math.min(ENEMY_BASE_X - 42, u.x + rDir * (u.speed * 1.28) * dt));
+              u.state = 'walk';
+            } else if (u.attackTimer <= 0.1) {
               u.state = 'idle';
             }
             continue;
@@ -6127,15 +6403,57 @@
             }
           }
 
+          if (e.remoteCtrlTimer > 0 && e.isRealPlayerUnit) {
+            e.remoteCtrlTimer = Math.max(0, e.remoteCtrlTimer - dt);
+            const rDir = e.remoteCtrlDir || 0;
+            if (rDir !== 0) {
+              e.facing = rDir;
+              e.x = Math.max(ALLY_BASE_X + 42, Math.min(ENEMY_BASE_X - 20, e.x + rDir * (e.speed * 1.28) * dt));
+              e.state = 'walk';
+            } else if (e.attackTimer <= 0.1) {
+              e.state = 'idle';
+            }
+            continue;
+          }
+
+          if (e.type === 'miner') {
+            const mineX = e.mineTargetX || (ENEMY_BASE_X - 160);
+            const distToMine = mineX - e.x;
+            if (Math.abs(distToMine) > 5) {
+              e.state = 'walk';
+              e.facing = Math.sign(distToMine) || -1;
+              e.x += Math.sign(distToMine) * e.speed * dt;
+            } else {
+              e.state = 'mine';
+              e.facing = -1;
+              e.mineTimer = (e.mineTimer || 0) + dt;
+              if (e.mineTimer >= 1.6) {
+                e.mineTimer -= 1.6;
+                spawnParticles(e.x - 10, -10, '#38bdf8', 5, 0.7);
+                if (NetSync.isRealPvpHost()) {
+                  NetSync.sendToPartner({ type: 'pvp_gold', amount: Math.round(MINER_GOLD_PER_SEC * 1.6) });
+                }
+              }
+            }
+            continue;
+          }
+
+          e.facing = -1;
           const distToBase = e.x - (ALLY_BASE_X + 36);
           if (target && minDist <= e.range) {
             e.state = 'attack';
-            if (e.type === 'spear' || e.type === 'darkmage') {
+            if (e.type === 'spear' || e.type === 'darkmage' || e.type === 'archer') {
               e.drawProgress = Math.min(1, 1 - Math.max(0, e.attackTimer / e.attackCooldown));
               if (e.attackTimer <= 0) {
-                fireArcProjectile(e, target.x, e.type === 'darkmage' ? 'darkorb' : 'spear');
+                const pKind = e.type === 'darkmage' ? 'darkorb' : (e.type === 'archer' ? 'arrow' : 'spear');
+                fireArcProjectile(e, target.x, pKind);
                 e.attackTimer = e.attackCooldown;
                 e.drawProgress = 0;
+              }
+            } else if (e.type === 'mage') {
+              if (e.attackTimer <= 0) {
+                castMageLightning(e, target);
+                e.attackTimer = e.attackCooldown;
               }
             } else {
               if (e.attackTimer <= 0) {
@@ -6145,10 +6463,11 @@
             }
           } else if (distToBase <= e.range) {
             e.state = 'attack';
-            if (e.type === 'spear' || e.type === 'darkmage') {
+            if (e.type === 'spear' || e.type === 'darkmage' || e.type === 'archer') {
               e.drawProgress = Math.min(1, 1 - Math.max(0, e.attackTimer / e.attackCooldown));
               if (e.attackTimer <= 0) {
-                fireArcProjectile(e, ALLY_BASE_X + 20, e.type === 'darkmage' ? 'darkorb' : 'spear');
+                const pKind = e.type === 'darkmage' ? 'darkorb' : (e.type === 'archer' ? 'arrow' : 'spear');
+                fireArcProjectile(e, ALLY_BASE_X + 20, pKind);
                 e.attackTimer = e.attackCooldown;
                 e.drawProgress = 0;
               }
@@ -7087,20 +7406,16 @@
       }
 
       function getUnitSheetKey(u) {
-        if (u.side === 'ally') {
-          if (u.type === 'miner') return 'miner_sheet';
-          if (u.type === 'shield') return 'shield_sheet';
-          if (u.type === 'archer') return 'archer_sheet';
-          if (u.type === 'lancer') return 'commander_sheet';
-          if (u.type === 'mage') return 'mage_sheet';
-          return null;
-        } else {
-          if (u.type === 'runner') return 'scout_sheet';
-          if (u.type === 'brute' || u.type === 'boss') return 'brute_sheet';
-          if (u.type === 'spear') return 'spear_sheet';
-          if (u.type === 'darkmage') return 'darkmage_sheet';
-          return null;
-        }
+        if (u.type === 'miner') return 'miner_sheet';
+        if (u.type === 'shield') return 'shield_sheet';
+        if (u.type === 'archer') return 'archer_sheet';
+        if (u.type === 'lancer') return 'commander_sheet';
+        if (u.type === 'mage') return 'mage_sheet';
+        if (u.type === 'runner') return 'scout_sheet';
+        if (u.type === 'brute' || u.type === 'boss') return 'brute_sheet';
+        if (u.type === 'spear') return 'spear_sheet';
+        if (u.type === 'darkmage') return 'darkmage_sheet';
+        return null;
       }
 
       function drawStickman(u) {
@@ -7244,8 +7559,9 @@
             ctx.restore();
           }
 
-          // Flip enemies left, and flip retreating or left-facing controlled allies
-          if (u.side === 'enemy' || (u.side === 'ally' && (u.retreating || u.facing === -1))) {
+          // Flip enemies left (unless remote-controlled right), and flip retreating or left-facing controlled allies
+          const shouldFlip = u.side === 'enemy' ? (u.facing !== 1) : (u.retreating || u.facing === -1);
+          if (shouldFlip) {
             ctx.scale(-1, 1);
           }
 
@@ -8484,7 +8800,7 @@
       let ptrDownY = 0;
       let ptrMoved = false;
 
-      function findAllyAtClientPos(clientX, clientY) {
+      function findAllyAtClientPos(clientX, clientY, onlyMine) {
         const rect = canvas.getBoundingClientRect();
         const cx = clientX - rect.left;
         const cy = clientY - rect.top;
@@ -8492,6 +8808,7 @@
         let bestDist = 54;
         for (let i = state.allies.length - 1; i >= 0; i--) {
           const u = state.allies[i];
+          if (onlyMine && !isMyOwnUnit(u)) continue;
           const ux = wx(u.x);
           const uy = groundY + (u.yOffset || 0) * 0.5 - 28 * unitScale * (u.scale || 1);
           const dx = Math.abs(cx - ux);
@@ -8518,7 +8835,7 @@
       });
       window.addEventListener('pointermove', function (e) {
         if (state.mode === 'playing' && !camDragging) {
-          const hit = findAllyAtClientPos(e.clientX, e.clientY);
+          const hit = findAllyAtClientPos(e.clientX, e.clientY, true);
           hoveredAllyId = hit ? hit.id : null;
           canvas.style.cursor = hit ? 'pointer' : 'grab';
         }
@@ -8537,7 +8854,8 @@
       });
       window.addEventListener('pointerup', function (e) {
         if (camDragging && !ptrMoved && state.mode === 'playing') {
-          const hit = findAllyAtClientPos(e.clientX, e.clientY);
+          const hitMine = findAllyAtClientPos(e.clientX, e.clientY, true);
+          const hit = hitMine || findAllyAtClientPos(e.clientX, e.clientY, false);
           if (hit) {
             selectControlledUnit(hit);
           }
